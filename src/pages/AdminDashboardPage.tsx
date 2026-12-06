@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react';
 import { supabase } from '@/lib/supabase';
 import type { Client, Therapist, TherapistPhoto, Promotion, Raffle } from '@/lib/types';
+import { DAILY_RAFFLE } from '@/lib/types';
 import { PageHeader } from '@/components/PageHeader';
 import { Avatar, Badge, EmptyState, Spinner } from '@/components/ui';
-import { formatDateBR, formatDateTimeBR } from '@/lib/format';
+import { formatDateBR, formatDateTimeBR, formatBRL } from '@/lib/format';
 import { Link } from '@/lib/router';
 import {
   Users, ImageIcon, Gift, Percent, Inbox, Trash2, ShieldCheck, BadgeCheck, Clock,
-  Plus, X, UserCheck, UserX, Star, StarOff, Check,
+  Plus, X, UserCheck, UserX, Star, StarOff, Check, Ticket, Sparkles, PartyPopper,
 } from 'lucide-react';
 
 type Tab = 'therapists' | 'photos' | 'clients' | 'promotions' | 'raffles' | 'inbox';
@@ -28,7 +29,7 @@ export function AdminDashboardPage() {
   const [photos, setPhotos] = useState<(TherapistPhoto & { therapists?: { name: string } })[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
   const [promotions, setPromotions] = useState<Promotion[]>([]);
-  const [raffles, setRaffles] = useState<Raffle[]>([]);
+  const [raffles, setRaffles] = useState<RaffleWithStats[]>([]);
 
   const loadAll = async () => {
     const [t, ph, c, p, r] = await Promise.all([
@@ -36,13 +37,13 @@ export function AdminDashboardPage() {
       supabase.from('therapist_photos').select('*, therapists(name)').order('created_at', { ascending: false }),
       supabase.from('clients').select('*').order('created_at', { ascending: false }),
       supabase.from('promotions').select('*').order('created_at', { ascending: false }),
-      supabase.from('raffles').select('*').order('created_at', { ascending: false }),
+      supabase.from('raffles').select('*, raffle_entries(count)').order('created_at', { ascending: false }),
     ]);
     setTherapists((t.data ?? []) as Therapist[]);
     setPhotos((ph.data ?? []) as unknown as typeof photos);
     setClients((c.data ?? []) as Client[]);
     setPromotions((p.data ?? []) as Promotion[]);
-    setRaffles((r.data ?? []) as Raffle[]);
+    setRaffles((r.data ?? []) as unknown as RaffleWithStats[]);
     setLoading(false);
   };
 
@@ -137,8 +138,7 @@ export function AdminDashboardPage() {
         )}
         {tab === 'clients' && <ClientsTab clients={clients} />}
         {tab === 'promotions' && <PromotionsTab promotions={promotions} onReload={loadAll} />}
-        {tab === 'raffles' && <RafflesTab raffles={raffles} clients={clients} onReload={loadAll} />}
-        {tab === 'inbox' && <InboxTab />}
+        {tab === 'raffles' && <RafflesTab raffles={raffles} clients={clients} onReload={loadAll} />}        {tab === 'inbox' && <InboxTab />}
       </main>
     </div>
   );
@@ -463,14 +463,23 @@ function PromotionsTab({ promotions, onReload }: { promotions: Promotion[]; onRe
   );
 }
 
-/* ---------- Aba: Sorteios ---------- */
-function RafflesTab({ raffles, clients, onReload }: { raffles: Raffle[]; clients: Client[]; onReload: () => void }) {
+/* ---------- Aba: Sorteios (rifas) ---------- */
+interface RaffleWithStats extends Raffle {
+  entries?: { count: number }[];
+}
+
+function RafflesTab({ raffles, clients, onReload }: { raffles: RaffleWithStats[]; clients: Client[]; onReload: () => void }) {
   const [showForm, setShowForm] = useState(false);
   const [title, setTitle] = useState('');
   const [prize, setPrize] = useState('');
   const [drawDate, setDrawDate] = useState('');
+  const [kind, setKind] = useState<'ticketed' | 'auto'>('ticketed');
+  const [price, setPrice] = useState('10');
+  const [minTickets, setMinTickets] = useState('20');
   const [saving, setSaving] = useState(false);
   const [drawing, setDrawing] = useState<string | null>(null);
+  const [sellFor, setSellFor] = useState<RaffleWithStats | null>(null);
+  const [result, setResult] = useState<{ raffle: string; client: string } | null>(null);
 
   const submit = async () => {
     if (!title.trim()) return;
@@ -480,101 +489,414 @@ function RafflesTab({ raffles, clients, onReload }: { raffles: Raffle[]; clients
       prize: prize.trim(),
       draw_date: drawDate || null,
       active: true,
+      kind,
+      ticket_price_cents: kind === 'ticketed' ? Math.round(parseFloat(price || '0') * 100) : 0,
+      min_tickets: kind === 'ticketed' ? Math.max(0, parseInt(minTickets || '0', 10)) : 0,
     });
     setSaving(false);
     setShowForm(false);
-    setTitle(''); setPrize(''); setDrawDate('');
+    setTitle(''); setPrize(''); setDrawDate(''); setPrice('10'); setMinTickets('20');
     onReload();
   };
 
-  const drawWinner = async (raffle: Raffle) => {
-    if (clients.length === 0) return;
+  const createDaily = async () => {
+    setSaving(true);
+    await supabase.from('raffles').insert({
+      title: DAILY_RAFFLE.title,
+      prize: DAILY_RAFFLE.prize,
+      draw_date: new Date().toISOString().slice(0, 10),
+      active: true,
+      kind: 'ticketed',
+      ticket_price_cents: DAILY_RAFFLE.ticketPriceCents,
+      min_tickets: DAILY_RAFFLE.minTickets,
+    });
+    setSaving(false);
+    onReload();
+  };
+
+  const drawWinner = async (raffle: RaffleWithStats) => {
     setDrawing(raffle.id);
-    // Pega participantes deste sorteio; se nenhum, usa todos os clientes
     const { data: entries } = await supabase
       .from('raffle_entries')
-      .select('client_id')
+      .select('client_id, ticket_number')
       .eq('raffle_id', raffle.id);
-    const pool = (entries ?? []).map((e) => e.client_id);
-    const candidates = pool.length > 0 ? pool : clients.map((c) => c.id);
-    const winner = candidates[Math.floor(Math.random() * candidates.length)];
-    await supabase.from('raffles').update({ winner_client_id: winner, active: false }).eq('id', raffle.id);
+
+    let winnerId: string | null = null;
+    if (raffle.kind === 'ticketed') {
+      const sold = (entries ?? []).filter((e) => e.ticket_number !== null);
+      if (sold.length < raffle.min_tickets) {
+        setDrawing(null);
+        return;
+      }
+      const winner = sold[Math.floor(Math.random() * sold.length)];
+      winnerId = winner.client_id;
+    } else {
+      const pool = (entries ?? []).map((e) => e.client_id);
+      const candidates = pool.length > 0 ? pool : clients.map((c) => c.id);
+      if (candidates.length === 0) {
+        setDrawing(null);
+        return;
+      }
+      winnerId = candidates[Math.floor(Math.random() * candidates.length)];
+    }
+
+    await supabase
+      .from('raffles')
+      .update({ winner_client_id: winnerId, active: false })
+      .eq('id', raffle.id);
+    const winnerClient = clients.find((c) => c.id === winnerId);
+    setResult({ raffle: raffle.prize || raffle.title, client: winnerClient?.name ?? '—' });
     setDrawing(null);
     onReload();
   };
 
+  const dailyExists = raffles.some(
+    (r) =>
+      r.kind === 'ticketed' &&
+      r.active &&
+      r.draw_date === new Date().toISOString().slice(0, 10),
+  );
+
   return (
     <div className="flex flex-col gap-4">
-      <button
-        onClick={() => setShowForm((s) => !s)}
-        className="self-start inline-flex items-center gap-2 rounded-full bg-primary-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-primary-700 active:scale-95 transition"
-      >
-        {showForm ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
-        {showForm ? 'Cancelar' : 'Novo sorteio'}
-      </button>
+      {/* Rifa do dia — destaque */}
+      <div className="rounded-3xl bg-gradient-to-br from-accent-600 to-accent-800 text-white p-6 shadow-lift relative overflow-hidden">
+        <Ticket className="absolute -right-4 -bottom-6 h-36 w-36 text-white/10" />
+        <div className="flex items-center gap-2 mb-2">
+          <Sparkles className="h-4 w-4 text-accent-200" />
+          <span className="text-xs font-bold uppercase tracking-widest text-accent-200">Promoção diária</span>
+        </div>
+        <h2 className="font-display text-2xl font-semibold">Rifa de {formatBRL(DAILY_RAFFLE.ticketPriceCents)} — {DAILY_RAFFLE.prize}</h2>
+        <p className="text-sm text-accent-100 mt-1.5 max-w-md">
+          Sorteio válido quando {DAILY_RAFFLE.minTickets} números forem vendados. Números ilimitados
+          por cliente. O sorteio escolhe entre os números vendados.
+        </p>
+        <button
+          onClick={createDaily}
+          disabled={saving || dailyExists}
+          className="mt-4 inline-flex items-center gap-2 rounded-full bg-white text-accent-800 px-5 py-2.5 text-sm font-bold hover:bg-accent-50 disabled:opacity-60 active:scale-95 transition"
+        >
+          {saving ? <Spinner className="h-4 w-4" /> : dailyExists ? <Check className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
+          {dailyExists ? 'Rifa de hoje já criada' : 'Criar rifa do dia'}
+        </button>
+      </div>
+
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="text-sm font-semibold uppercase tracking-wide text-neutral-400">
+          Todas as rifas e sorteios ({raffles.length})
+        </h2>
+        <button
+          onClick={() => setShowForm((s) => !s)}
+          className="inline-flex items-center gap-2 rounded-full bg-primary-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-primary-700 active:scale-95 transition"
+        >
+          {showForm ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
+          {showForm ? 'Cancelar' : 'Nova rifa'}
+        </button>
+      </div>
 
       {showForm && (
         <div className="rounded-3xl bg-white border border-neutral-100 shadow-soft p-6 animate-fade-up">
-          <div className="grid sm:grid-cols-3 gap-4">
-            <label className="block">
+          <div className="grid sm:grid-cols-2 gap-4">
+            <label className="block sm:col-span-2">
               <span className="text-sm font-medium text-neutral-700">Título *</span>
-              <input value={title} onChange={(e) => setTitle(e.target.value)} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400" placeholder="Ex.: Sorteio de maio" />
+              <input value={title} onChange={(e) => setTitle(e.target.value)} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400" placeholder="Ex.: Rifa de junho — Cesta de aromaterapia" />
             </label>
             <label className="block">
               <span className="text-sm font-medium text-neutral-700">Prêmio</span>
-              <input value={prize} onChange={(e) => setPrize(e.target.value)} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400" placeholder="Ex.: Sessão grátis" />
+              <input value={prize} onChange={(e) => setPrize(e.target.value)} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400" placeholder="Ex.: Sessão de 1h grátis" />
             </label>
             <label className="block">
               <span className="text-sm font-medium text-neutral-700">Data do sorteio</span>
               <input type="date" value={drawDate} onChange={(e) => setDrawDate(e.target.value)} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400" />
             </label>
+            <label className="block sm:col-span-2">
+              <span className="text-sm font-medium text-neutral-700">Tipo</span>
+              <div className="mt-2 grid grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setKind('ticketed')}
+                  className={`rounded-2xl border px-4 py-3 text-left transition ${kind === 'ticketed' ? 'border-primary-500 bg-primary-50 ring-2 ring-primary-300' : 'border-neutral-200 hover:bg-neutral-50'}`}
+                >
+                  <p className="text-sm font-semibold text-neutral-900">Rifa com números</p>
+                  <p className="text-xs text-neutral-500 mt-0.5">Cliente compra números pelo preço definido</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setKind('auto')}
+                  className={`rounded-2xl border px-4 py-3 text-left transition ${kind === 'auto' ? 'border-primary-500 bg-primary-50 ring-2 ring-primary-300' : 'border-neutral-200 hover:bg-neutral-50'}`}
+                >
+                  <p className="text-sm font-semibold text-neutral-900">Todos entram</p>
+                  <p className="text-xs text-neutral-500 mt-0.5">Grátis para quem já é cadastrado</p>
+                </button>
+              </div>
+            </label>
+            {kind === 'ticketed' && (
+              <>
+                <label className="block">
+                  <span className="text-sm font-medium text-neutral-700">Preço do número (R$)</span>
+                  <input type="number" min="0" step="0.01" value={price} onChange={(e) => setPrice(e.target.value)} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400" />
+                </label>
+                <label className="block">
+                  <span className="text-sm font-medium text-neutral-700">Mínimo de números para sortear</span>
+                  <input type="number" min="0" value={minTickets} onChange={(e) => setMinTickets(e.target.value)} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400" />
+                </label>
+              </>
+            )}
           </div>
           <button
             onClick={submit}
             disabled={saving || !title.trim()}
             className="mt-4 rounded-full bg-primary-600 px-6 py-2.5 text-sm font-semibold text-white hover:bg-primary-700 disabled:opacity-50 transition inline-flex items-center gap-2"
           >
-            {saving && <Spinner className="h-4 w-4" />} Criar sorteio
+            {saving && <Spinner className="h-4 w-4" />} Criar rifa
           </button>
         </div>
       )}
 
+      {sellFor && (
+        <SellTicketsModal
+          raffle={sellFor}
+          clients={clients}
+          onClose={() => setSellFor(null)}
+          onSold={() => {
+            setSellFor(null);
+            onReload();
+          }}
+        />
+      )}
+
+      {result && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setResult(null)}>
+          <div className="rounded-3xl bg-white p-8 max-w-sm w-full text-center animate-fade-up shadow-lift" onClick={(e) => e.stopPropagation()}>
+            <div className="h-16 w-16 rounded-full bg-success-50 text-success-600 flex items-center justify-center mx-auto">
+              <PartyPopper className="h-8 w-8" />
+            </div>
+            <p className="text-xs font-bold uppercase tracking-widest text-accent-600 mt-4">Ganhador sorteado</p>
+            <h3 className="font-display text-2xl font-semibold text-neutral-900 mt-1">{result.client}</h3>
+            <p className="text-sm text-neutral-500 mt-2">Ganhou: {result.raffle}</p>
+            <button
+              onClick={() => setResult(null)}
+              className="mt-6 rounded-full bg-primary-600 px-6 py-2.5 text-sm font-semibold text-white hover:bg-primary-700 transition"
+            >
+              Fechar
+            </button>
+          </div>
+        </div>
+      )}
+
       {raffles.length === 0 ? (
-        <EmptyState icon={<Gift className="h-6 w-6" />} title="Nenhum sorteio" description="Crie o primeiro sorteio de brindes para engajar os clientes." />
+        <EmptyState icon={<Gift className="h-6 w-6" />} title="Nenhuma rifa ou sorteio" description="Use o botão da rifa diária acima ou crie uma nova rifa personalizada." />
       ) : (
         <div className="grid sm:grid-cols-2 gap-4">
           {raffles.map((r) => {
+            const sold = r.entries?.[0]?.count ?? 0;
             const winner = clients.find((c) => c.id === r.winner_client_id);
+            const progress = r.min_tickets > 0 ? Math.min(100, Math.round((sold / r.min_tickets) * 100)) : 0;
+            const canDraw = r.kind === 'ticketed' ? sold >= r.min_tickets : sold > 0 || clients.length > 0;
             return (
-              <div key={r.id} className={`rounded-2xl border p-5 shadow-soft ${r.active ? 'bg-white border-primary-200' : 'bg-neutral-100 border-neutral-200'}`}>
+              <div key={r.id} className={`rounded-2xl border p-5 shadow-soft ${r.active ? 'bg-white border-primary-200' : 'bg-neutral-100 border-neutral-200 opacity-80'}`}>
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="font-semibold text-neutral-900">{r.prize || r.title}</p>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Badge tone={r.kind === 'ticketed' ? 'accent' : 'primary'}>
+                        {r.kind === 'ticketed' ? `${formatBRL(r.ticket_price_cents)} / número` : 'Grátis'}
+                      </Badge>
+                      <Badge tone={r.active ? 'success' : 'neutral'}>{r.active ? 'Ativa' : 'Encerrada'}</Badge>
+                    </div>
+                    <h3 className="font-semibold text-neutral-900 mt-2">{r.prize || r.title}</h3>
                     <p className="text-sm text-neutral-500">{r.title !== r.prize ? r.title : ''}</p>
                     {r.draw_date && <p className="text-xs text-neutral-400 mt-1">Sorteio em {formatDateBR(r.draw_date)}</p>}
-                    {winner && (
-                      <Badge tone="success" className="mt-2">
-                        <BadgeCheck className="h-3 w-3" /> Vencedor: {winner.name}
-                      </Badge>
-                    )}
                   </div>
-                  <Badge tone={r.active ? 'primary' : 'neutral'}>{r.active ? 'Ativo' : 'Encerrado'}</Badge>
                 </div>
+
+                {r.kind === 'ticketed' && (
+                  <div className="mt-4">
+                    <div className="flex items-center justify-between text-xs mb-1.5">
+                      <span className="font-semibold text-neutral-700">{sold} números vendados</span>
+                      <span className="text-neutral-400">mínimo {r.min_tickets}</span>
+                    </div>
+                    <div className="h-2 rounded-full bg-neutral-100 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-500 ${sold >= r.min_tickets ? 'bg-success-500' : 'bg-accent-500'}`}
+                        style={{ width: `${progress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {winner && (
+                  <Badge tone="success" className="mt-3">
+                    <BadgeCheck className="h-3 w-3" /> Vencedor: {winner.name}
+                  </Badge>
+                )}
+
                 {r.active && (
-                  <button
-                    onClick={() => drawWinner(r)}
-                    disabled={drawing === r.id || clients.length === 0}
-                    className="mt-4 w-full rounded-full bg-accent-500 py-2.5 text-sm font-semibold text-white hover:bg-accent-600 disabled:opacity-50 active:scale-[.98] transition inline-flex items-center justify-center gap-2"
-                  >
-                    {drawing === r.id ? <Spinner className="h-4 w-4" /> : <Gift className="h-4 w-4" />}
-                    {clients.length === 0 ? 'Sem clientes ainda' : 'Sortear vencedor'}
-                  </button>
+                  <div className="mt-4 grid grid-cols-2 gap-2">
+                    {r.kind === 'ticketed' && (
+                      <button
+                        onClick={() => setSellFor(r)}
+                        className="rounded-full bg-primary-600 py-2.5 text-xs font-semibold text-white hover:bg-primary-700 active:scale-95 transition"
+                      >
+                        Vender número
+                      </button>
+                    )}
+                    <button
+                      onClick={() => drawWinner(r)}
+                      disabled={drawing === r.id || !canDraw}
+                      className={`rounded-full py-2.5 text-xs font-semibold text-white transition disabled:opacity-40 active:scale-95 ${r.kind === 'ticketed' ? 'bg-accent-500 hover:bg-accent-600' : 'bg-accent-500 hover:bg-accent-600 col-span-2'}`}
+                    >
+                      {drawing === r.id ? <Spinner className="h-4 w-4 mx-auto" /> : sold >= r.min_tickets && r.kind === 'ticketed' ? 'Sortear vencedor' : 'Sortear'}
+                    </button>
+                  </div>
+                )}
+                {r.active && r.kind === 'ticketed' && sold < r.min_tickets && (
+                  <p className="mt-2 text-[11px] text-neutral-400 text-center">
+                    Faltam {r.min_tickets - sold} números para liberar o sorteio
+                  </p>
                 )}
               </div>
             );
           })}
         </div>
       )}
+    </div>
+  );
+}
+
+/* ---------- Modal: vender número de rifa ---------- */
+function SellTicketsModal({
+  raffle,
+  clients,
+  onClose,
+  onSold,
+}: {
+  raffle: Raffle;
+  clients: Client[];
+  onClose: () => void;
+  onSold: () => void;
+}) {
+  const [clientId, setClientId] = useState('');
+  const [qty, setQty] = useState(1);
+  const [search, setSearch] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const filtered = clients.filter((c) => c.name.toLowerCase().includes(search.toLowerCase()));
+
+  const sell = async () => {
+    if (!clientId) {
+      setError('Escolha um cliente.');
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    // Busca os números já vendados nesta rifa
+    const { data: existing } = await supabase
+      .from('raffle_entries')
+      .select('ticket_number')
+      .eq('raffle_id', raffle.id);
+    const used = new Set((existing ?? []).map((e) => e.ticket_number).filter((n) => n !== null));
+    // Pega os primeiros números livres a partir do 1
+    const next: number[] = [];
+    let n = 1;
+    while (next.length < qty && n < 10000) {
+      if (!used.has(n)) next.push(n);
+      n++;
+    }
+    const inserts = next.map((num) => ({ raffle_id: raffle.id, client_id: clientId, ticket_number: num }));
+    const { error: err } = await supabase.from('raffle_entries').insert(inserts);
+    setSaving(false);
+    if (err) {
+      setError('Erro ao vendar os números. Tente novamente.');
+      return;
+    }
+    onSold();
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 p-0 sm:p-4" onClick={onClose}>
+      <div
+        className="rounded-t-3xl sm:rounded-3xl bg-white w-full max-w-md max-h-[85vh] overflow-y-auto animate-fade-up shadow-lift"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="sticky top-0 bg-white border-b border-neutral-100 px-6 py-4 flex items-center justify-between">
+          <div>
+            <h3 className="font-semibold text-neutral-900">Vender números</h3>
+            <p className="text-xs text-neutral-500">{raffle.prize || raffle.title} · {formatBRL(raffle.ticket_price_cents)} cada</p>
+          </div>
+          <button onClick={onClose} className="h-9 w-9 rounded-full bg-neutral-100 flex items-center justify-center text-neutral-500 hover:bg-neutral-200 transition" aria-label="Fechar">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="p-6">
+          <label className="block">
+            <span className="text-sm font-medium text-neutral-700">Buscar cliente</span>
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400"
+              placeholder="Digite o nome…"
+            />
+          </label>
+          <div className="mt-3 max-h-48 overflow-y-auto rounded-2xl border border-neutral-100 divide-y divide-neutral-100">
+            {filtered.length === 0 ? (
+              <p className="text-sm text-neutral-400 text-center py-6">Nenhum cliente encontrado.</p>
+            ) : (
+              filtered.map((c) => (
+                <button
+                  key={c.id}
+                  onClick={() => setClientId(c.id)}
+                  className={`w-full text-left px-4 py-3 flex items-center justify-between transition ${clientId === c.id ? 'bg-primary-50' : 'hover:bg-neutral-50'}`}
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-neutral-900 truncate">{c.name}</p>
+                    <p className="text-xs text-neutral-400 truncate">{c.whatsapp || c.email || '—'}</p>
+                  </div>
+                  {clientId === c.id && <Check className="h-4 w-4 text-primary-600 shrink-0" />}
+                </button>
+              ))
+            )}
+          </div>
+
+          <label className="block mt-4">
+            <span className="text-sm font-medium text-neutral-700">Quantidade de números</span>
+            <div className="mt-2 flex items-center gap-3">
+              <button
+                onClick={() => setQty((q) => Math.max(1, q - 1))}
+                className="h-11 w-11 rounded-full bg-neutral-100 text-neutral-700 font-bold hover:bg-neutral-200 active:scale-90 transition"
+                aria-label="Diminuir"
+              >
+                −
+              </button>
+              <span className="font-display text-2xl font-semibold w-10 text-center tabular-nums">{qty}</span>
+              <button
+                onClick={() => setQty((q) => Math.min(50, q + 1))}
+                className="h-11 w-11 rounded-full bg-neutral-100 text-neutral-700 font-bold hover:bg-neutral-200 active:scale-90 transition"
+                aria-label="Aumentar"
+              >
+                +
+              </button>
+              <span className="text-sm text-neutral-500 ml-2">
+                Total: <strong className="text-neutral-900">{formatBRL(qty * raffle.ticket_price_cents)}</strong>
+              </span>
+            </div>
+          </label>
+
+          {error && (
+            <p className="mt-4 rounded-xl bg-error-50 border border-error-500/30 px-4 py-3 text-sm text-error-700">{error}</p>
+          )}
+
+          <button
+            onClick={sell}
+            disabled={saving || !clientId}
+            className="mt-6 w-full rounded-full bg-primary-600 py-3 font-semibold text-white hover:bg-primary-700 disabled:opacity-50 active:scale-[.98] transition inline-flex items-center justify-center gap-2"
+          >
+            {saving ? <Spinner className="h-5 w-5" /> : <Ticket className="h-5 w-5" />}
+            Confirmar venda
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

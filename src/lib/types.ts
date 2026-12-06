@@ -100,6 +100,9 @@ export interface Raffle {
   draw_date: string | null;
   active: boolean;
   winner_client_id: string | null;
+  kind: 'auto' | 'ticketed';
+  ticket_price_cents: number;
+  min_tickets: number;
   created_at: string;
 }
 
@@ -107,8 +110,16 @@ export interface RaffleEntry {
   id: string;
   raffle_id: string;
   client_id: string;
+  ticket_number: number | null;
   created_at: string;
 }
+
+export const DAILY_RAFFLE = {
+  title: 'Rifa do dia — Massagem 1h',
+  prize: 'Massagem relaxante de 1 hora',
+  ticketPriceCents: 1000,
+  minTickets: 20,
+};
 
 export const TRUST_LABELS: Record<TrustLevel, { label: string; hint: string }> = {
   unverified: {

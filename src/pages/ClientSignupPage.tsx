@@ -2,8 +2,8 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { supabase } from '@/lib/supabase';
 import { PageHeader } from '@/components/PageHeader';
 import { Badge, Spinner } from '@/components/ui';
-import { formatDateBR } from '@/lib/format';
-import { Gift, PartyPopper, UserPlus } from 'lucide-react';
+import { formatDateBR, formatBRL } from '@/lib/format';
+import { Gift, PartyPopper, UserPlus, Ticket } from 'lucide-react';
 
 interface RaffleWithCount {
   id: string;
@@ -11,6 +11,9 @@ interface RaffleWithCount {
   prize: string;
   draw_date: string | null;
   active: boolean;
+  kind: 'auto' | 'ticketed';
+  ticket_price_cents: number;
+  min_tickets: number;
   entries: { count: number }[];
 }
 
@@ -29,7 +32,7 @@ export function ClientSignupPage() {
   const loadRaffles = async () => {
     const { data } = await supabase
       .from('raffles')
-      .select('id, title, prize, draw_date, active, raffle_entries(count)')
+      .select('id, title, prize, draw_date, active, kind, ticket_price_cents, min_tickets, raffle_entries(count)')
       .eq('active', true)
       .order('created_at', { ascending: false });
     if (data) {
@@ -72,7 +75,7 @@ export function ClientSignupPage() {
       setError('Não foi possível concluir o cadastro. Tente novamente.');
       return;
     }
-    // Participa automaticamente dos sorteios ativos
+    // Participa automaticamente das rifas gratuitas ("todos entram")
     const { data: client } = await supabase
       .from('clients')
       .select('id')
@@ -80,9 +83,12 @@ export function ClientSignupPage() {
       .limit(1)
       .maybeSingle();
     if (client) {
-      await supabase
-        .from('raffle_entries')
-        .insert(raffles.map((r) => ({ raffle_id: r.id, client_id: client.id })));
+      const autoRaffles = raffles.filter((r) => r.kind === 'auto');
+      if (autoRaffles.length > 0) {
+        await supabase
+          .from('raffle_entries')
+          .insert(autoRaffles.map((r) => ({ raffle_id: r.id, client_id: client.id })));
+      }
     }
     setDone(true);
   };
@@ -98,8 +104,8 @@ export function ClientSignupPage() {
             </div>
             <h2 className="font-display text-2xl font-semibold mt-4 text-neutral-900">Cadastro concluído!</h2>
             <p className="mt-2 text-neutral-600">
-              Você já está participando dos sorteios ativos e vai receber as promoções exclusivas
-              primeiro no seu WhatsApp.
+              Você já está participando dos sorteios gratuitos ativos. Para comprar números da rifa
+              do dia, fale com a gente pelo WhatsApp.
             </p>
             <a
               href="#/"
@@ -130,9 +136,15 @@ export function ClientSignupPage() {
                           {r.draw_date && ` · sorteio ${formatDateBR(r.draw_date)}`}
                         </p>
                       </div>
-                      <Badge tone="accent" className="bg-white/10 text-accent-200 border border-white/15 shrink-0">
-                        {r.entries[0]?.count ?? 0} participantes
-                      </Badge>
+                      {r.kind === 'ticketed' ? (
+                        <Badge tone="accent" className="bg-white/10 text-accent-200 border border-white/15 shrink-0">
+                          <Ticket className="h-3 w-3" /> {formatBRL(r.ticket_price_cents)} / número
+                        </Badge>
+                      ) : (
+                        <Badge tone="accent" className="bg-white/10 text-accent-200 border border-white/15 shrink-0">
+                          {r.entries[0]?.count ?? 0} participantes
+                        </Badge>
+                      )}
                     </div>
                   ))
                 )}
